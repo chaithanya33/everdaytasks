@@ -1,0 +1,101 @@
+• Implemented monitoring for EKS logs using ,fluent bit CloudWatch Logs, Subscription Filters, and Lambda
+• Created a test pod to generate custom error logs for validation
+• Configured subscription filter on EKS log group to forward ERROR logs to Lambda function
+• Developed Lambda function to perform deduplication logic using DynamoDB (1-hour suppression for repeated errors to send alerts after 1 hour also repeats same error again notfication)
+• Integrated SNS for real-time alert notifications on new or expired errors in test account
+
+____________________________________________________________________________________________
+
+lambda code //
+______________________________________________________________________________________
+
+import json
+import gzip
+import base64
+import time
+import hashlib
+import boto3
+
+dynamodb = boto3.resource('dynamodb')
+sns = boto3.client('sns')
+
+TABLE_NAME = 'ErrorDedupTable'
+SNS_TOPIC_ARN = 'arn:aws:sns:ap-southeast-2:337040980959:eks-error-alerts'
+
+table = dynamodb.Table(TABLE_NAME)
+
+SYSTEM_NAMESPACES = [
+    "kube-system",
+    "amazon-cloudwatch",
+    "amazon-network-flow-monitor",
+    "kube-public",
+    "kube-node-lease"
+]
+
+def lambda_handler(event, context):
+
+    compressed_payload = base64.b64decode(event['awslogs']['data'])
+    uncompressed_payload = gzip.decompress(compressed_payload)
+    logs = json.loads(uncompressed_payload)
+
+    for log_event in logs['logEvents']:
+        message = log_event['message']
+
+        print("🔍 Raw message:", message)  # ✅ DEBUG
+
+        try:
+            outer = json.loads(message)
+            inner_log = json.loads(outer.get("log", "{}"))
+        except:
+            print("❌ Skipping non-JSON log")  # ✅ DEBUG
+            continue
+
+        print("📦 Parsed log:", inner_log)  # ✅ DEBUG
+
+        if inner_log.get("level") != "ERROR":
+            print("⏭ Not an ERROR log")  # ✅ DEBUG
+            continue
+
+        namespace = outer.get("kubernetes", {}).get("namespace_name", "")
+        print("📍 Namespace:", namespace)  # ✅ DEBUG
+
+        if namespace in SYSTEM_NAMESPACES:
+            print("🚫 Ignoring system namespace")  # ✅ DEBUG
+            continue
+
+        error_message = inner_log.get("message", "")
+        print("🔥 Error message:", error_message)  # ✅ DEBUG
+
+        error_hash = hashlib.md5(error_message.encode()).hexdigest()
+        print("🔑 Hash:", error_hash)  # ✅ DEBUG
+
+        current_time = int(time.time())
+        expiry_time = current_time + 3600
+
+        response = table.get_item(Key={'error_id': error_hash})
+
+        if 'Item' in response:
+            last_seen = response['Item']['timestamp']
+            print("⏱ Last seen:", last_seen)  # ✅ DEBUG
+
+            if current_time - last_seen < 3600:
+                print("⛔ Duplicate error within 1 hour — skipping SNS")  # ✅ DEBUG
+                continue
+
+        print("📢 Sending SNS alert")  # ✅ DEBUG
+
+        sns.publish(
+            TopicArn=SNS_TOPIC_ARN,
+            Subject="EKS Error Alert",
+            Message=error_message
+        )
+
+        table.put_item(
+            Item={
+                'error_id': error_hash,
+                'timestamp': current_time,
+                'expiry_time': expiry_time
+            }
+        )
+
+    return {"status": "done"}
